@@ -12,3 +12,8 @@ scipy
 mlflow
 evidently
 fpdf2
+seaborn
+jupyter
+nbformat
+nbconvert
+ipykernel

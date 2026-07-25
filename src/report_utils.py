@@ -33,7 +33,7 @@ def markdown_to_pdf(md_text: str, out_path: Path):
     if i < len(lines) and lines[i].startswith("# "):
         pdf.set_font("Helvetica", "B", 16)
         pdf.set_x(pdf.l_margin)
-        pdf.multi_cell(width, 10, ascii_safe(lines[i][2:]))
+        pdf.multi_cell(width, 10, ascii_safe(lines[i][2:]), markdown=True)
         pdf.ln(2)
         i += 1
 
@@ -48,7 +48,7 @@ def markdown_to_pdf(md_text: str, out_path: Path):
             pdf.ln(3)
             pdf.set_font("Helvetica", "B", 13)
             pdf.set_x(pdf.l_margin)
-            pdf.multi_cell(width, 8, line[3:])
+            pdf.multi_cell(width, 8, line[3:], markdown=True)
             pdf.set_font("Helvetica", size=11)
             i += 1
         elif line.startswith("|"):
@@ -69,12 +69,12 @@ def markdown_to_pdf(md_text: str, out_path: Path):
             pdf.set_font("Helvetica", size=11)
             pdf.ln(2)
         elif line.startswith("- "):
-            pdf.multi_cell(width, 6, f"  * {line[2:]}")
+            pdf.multi_cell(width, 6, f"  * {line[2:]}", markdown=True)
             i += 1
         elif line.strip() == "":
             pdf.ln(2)
             i += 1
         else:
-            pdf.multi_cell(width, 6, line.replace("**", ""))
+            pdf.multi_cell(width, 6, line, markdown=True)
             i += 1
     pdf.output(str(out_path))

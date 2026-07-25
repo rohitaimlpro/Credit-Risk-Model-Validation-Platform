@@ -12,6 +12,7 @@ import json
 import time
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
@@ -59,6 +60,45 @@ def cv_auc(model_factory, X_train, y_train) -> tuple:
     return float(pd.Series(aucs).mean()), float(pd.Series(aucs).std())
 
 
+def paired_bootstrap_auc_test(y_test, proba_a, proba_b, n_bootstrap: int = 2000, random_state: int = RANDOM_STATE) -> dict:
+    """Is the AUC gap between two models real, or could it be sampling noise?
+
+    Resamples test rows (with replacement) many times; for each resample, computes both
+    models' AUC on the *same* resampled rows (paired, since both models are scored on the
+    same customers), then looks at the distribution of the AUC difference. If the resulting
+    95% CI excludes zero, the gap is unlikely to be noise.
+    """
+    rng = np.random.RandomState(random_state)
+    y_test = np.asarray(y_test)
+    proba_a = np.asarray(proba_a)
+    proba_b = np.asarray(proba_b)
+    n = len(y_test)
+
+    observed_diff = float(roc_auc_score(y_test, proba_a) - roc_auc_score(y_test, proba_b))
+
+    diffs = []
+    for _ in range(n_bootstrap):
+        idx = rng.randint(0, n, n)
+        y_s = y_test[idx]
+        if y_s.sum() == 0 or y_s.sum() == n:  # degenerate resample, only one class present
+            continue
+        diffs.append(roc_auc_score(y_s, proba_a[idx]) - roc_auc_score(y_s, proba_b[idx]))
+    diffs = np.array(diffs)
+
+    ci_low, ci_high = (float(x) for x in np.percentile(diffs, [2.5, 97.5]))
+    p_value = float(2 * min((diffs <= 0).mean(), (diffs >= 0).mean()))
+    significant = not (ci_low <= 0 <= ci_high)
+
+    return {
+        "n_bootstrap": int(len(diffs)),
+        "observed_auc_diff": observed_diff,
+        "ci_95_low": ci_low,
+        "ci_95_high": ci_high,
+        "p_value_approx": p_value,
+        "significant_at_0.05": bool(significant),
+    }
+
+
 def build_rationale(results: list) -> str:
     """Precise, numbers-driven rationale — compares the selected model to its actual
     closest competitor rather than asserting it dominates on every metric."""
@@ -97,7 +137,7 @@ def build_rationale(results: list) -> str:
     )
 
 
-def build_report_markdown(results: list, rationale: str) -> str:
+def build_report_markdown(results: list, rationale: str, significance: dict) -> str:
     selected = next(r for r in results if r["selected"])
     others = sorted((r for r in results if not r["selected"]), key=lambda r: -r["test_auc"])
 
@@ -140,6 +180,22 @@ def build_report_markdown(results: list, rationale: str) -> str:
         "",
         rationale,
         "",
+        "## Is the Gap Statistically Significant?",
+        "",
+        f"A paired bootstrap test ({significance['n_bootstrap']} resamples of the holdout set) comparing "
+        f"{significance['compared']} gives an observed AUC difference of "
+        f"{significance['observed_auc_diff']:+.4f}, with a 95% confidence interval of "
+        f"[{significance['ci_95_low']:+.4f}, {significance['ci_95_high']:+.4f}] "
+        f"(approx. p={significance['p_value_approx']:.3f}). "
+        + (
+            "The interval excludes zero, so the gap is unlikely to be sampling noise."
+            if significance["significant_at_0.05"]
+            else "The interval includes zero — on this holdout set alone, the gap between these two models "
+            "is **not** statistically distinguishable from noise. XGBoost is still selected on the combined "
+            "evidence (matching or better calibration, faster training, and a positive CV AUC margin), but "
+            "the holdout AUC difference specifically should not be oversold as a large, certain gap."
+        ),
+        "",
         "## Why Not the Others",
         "",
     ]
@@ -168,6 +224,7 @@ def run() -> list:
     X_train, X_test, y_train, y_test, _, _ = split_data(df)
 
     results = []
+    proba_by_model = {}
     for name, factory in MODEL_FACTORIES.items():
         print(f"Evaluating {name}...")
 
@@ -179,6 +236,7 @@ def run() -> list:
         train_seconds = time.perf_counter() - start
 
         proba_test = model.predict_proba(X_test)[:, 1]
+        proba_by_model[name] = proba_test
         test_auc = float(roc_auc_score(y_test, proba_test))
         test_brier = float(brier_score_loss(y_test, proba_test))
 
@@ -198,6 +256,20 @@ def run() -> list:
     results = sorted(results, key=lambda r: -r["test_auc"])
     rationale = build_rationale(results)
 
+    selected = next(r for r in results if r["selected"])
+    runner_up = min((r for r in results if not r["selected"]), key=lambda r: selected["test_auc"] - r["test_auc"])
+    print(f"Running paired bootstrap significance test: {selected['model']} vs {runner_up['model']}...")
+    significance = paired_bootstrap_auc_test(
+        y_test, proba_by_model[selected["model"]], proba_by_model[runner_up["model"]]
+    )
+    significance["compared"] = f"{selected['model']} vs {runner_up['model']}"
+    print(
+        f"  observed AUC diff = {significance['observed_auc_diff']:+.4f}, "
+        f"95% CI [{significance['ci_95_low']:+.4f}, {significance['ci_95_high']:+.4f}], "
+        f"p~={significance['p_value_approx']:.3f} -> "
+        f"{'SIGNIFICANT' if significance['significant_at_0.05'] else 'not significant'}"
+    )
+
     with open(MODELS_DIR / "model_comparison.json", "w") as f:
         json.dump(
             {
@@ -205,12 +277,13 @@ def run() -> list:
                 "selection_rationale": rationale,
                 "xgb_params": XGB_PARAMS,
                 "results": results,
+                "significance_test": significance,
             },
             f,
             indent=2,
         )
 
-    report_md = build_report_markdown(results, rationale)
+    report_md = build_report_markdown(results, rationale, significance)
     (REPORTS_DIR / "model_selection_report.md").write_text(report_md, encoding="utf-8")
     markdown_to_pdf(report_md, REPORTS_DIR / "model_selection_report.pdf")
 

@@ -1,9 +1,10 @@
 """Model Decision Log: a per-prediction audit trail for the scored test-set customers.
 
 Mimics the kind of record an organization keeps for reviewed model decisions —
-customer, probability, risk tier, and the top SHAP drivers behind that specific score.
-`scored_at` is a single batch timestamp (when this pipeline run scored the customers),
-not a per-row fabricated time, since these are batch-scored, not streaming, predictions.
+customer, probability, risk tier, the top SHAP drivers behind that specific score, and
+which model version produced it. `scored_at` is a single batch timestamp (when this
+pipeline run scored the customers), not a per-row fabricated time, since these are
+batch-scored, not streaming, predictions.
 """
 
 import json
@@ -14,6 +15,7 @@ import numpy as np
 import pandas as pd
 
 from src.explain import FEATURE_LABELS, load_shap_bundle, risk_tier
+from src.model_card import MODEL_VERSION
 
 MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
 TOP_N_REASONS = 3
@@ -41,6 +43,7 @@ def run() -> pd.DataFrame:
                 "top_feature_2": top_feats[1] if len(top_feats) > 1 else "",
                 "top_feature_3": top_feats[2] if len(top_feats) > 2 else "",
                 "actual_default": int(bundle["y_true"][i]),
+                "model_version": MODEL_VERSION,
                 "scored_at": scored_at,
             }
         )

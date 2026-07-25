@@ -135,6 +135,44 @@ def status_badge(auc: float) -> str:
     return "✓ Healthy" if auc >= 0.75 else "⚠ Needs Review"
 
 
+def render_shap_explanation(row: dict, base_value: float):
+    """Render a local SHAP explanation with the baseline shown explicitly, so the
+    displayed contributors read as movements FROM the baseline TO the final probability,
+    not additions on top of the final number. Only the largest individual contributors
+    are listed (not all features), so a residual line makes the arithmetic reconcile
+    exactly for anyone who checks it: baseline + shown + residual = final probability.
+    """
+    base_prob = 1 / (1 + np.exp(-base_value))
+    displayed_sum = sum(r["delta_pct_points"] for r in row["positive_reasons"]) + sum(
+        r["delta_pct_points"] for r in row["negative_reasons"]
+    )
+    full_gap = (row["probability"] - base_prob) * 100
+    residual = full_gap - displayed_sum
+    n_shown = len(row["positive_reasons"]) + len(row["negative_reasons"])
+    n_other = len(FEATURE_COLS) - n_shown
+
+    bc1, bc2 = st.columns(2)
+    bc1.metric("Model Baseline", f"{base_prob * 100:.0f}%",
+               help="Average predicted probability across all customers, before looking at anything specific about this one.")
+    bc2.metric("Predicted Probability", f"{row['probability'] * 100:.0f}%")
+
+    cc1, cc2 = st.columns(2)
+    with cc1:
+        st.write("**Largest contributors toward higher risk** (movement from baseline)")
+        for r in row["positive_reasons"]:
+            st.write(f"+ {r['label']}  ({r['delta_pct_points']:+.1f} pts)")
+    with cc2:
+        st.write("**Largest contributors toward lower risk** (movement from baseline)")
+        for r in row["negative_reasons"]:
+            st.write(f"- {r['label']}  ({r['delta_pct_points']:+.1f} pts)")
+
+    st.caption(
+        f"Baseline ({base_prob * 100:.1f}%) + shown contributors ({displayed_sum:+.1f} pts) + "
+        f"{n_other} other, smaller factors combined ({residual:+.1f} pts) = predicted probability "
+        f"({row['probability'] * 100:.1f}%). Only the largest individual contributors are listed above."
+    )
+
+
 # --------------------------------------------------------------------------------------
 # Sidebar navigation
 # --------------------------------------------------------------------------------------
@@ -204,18 +242,9 @@ if section == "Overview":
 
     st.subheader("Customer Explanation (example)")
     row = decompose(
-        bundle["shap_values"][0], bundle["base_value"], bundle["feature_names"], bundle["X_test"][0]
+        bundle["shap_values"][0], bundle["base_value"], bundle["feature_names"], bundle["X_test"][0], top_n=3
     )
-    cc1, cc2 = st.columns(2)
-    with cc1:
-        st.metric("Default Probability", f"{row['probability']*100:.0f}%")
-        st.write("**Top Positive Factors**")
-        for r in row["positive_reasons"][:3]:
-            st.write(f"+ {r['label']}")
-    with cc2:
-        st.write("**Top Negative Factors**")
-        for r in row["negative_reasons"][:3]:
-            st.write(f"- {r['label']}")
+    render_shap_explanation(row, bundle["base_value"])
     st.caption("See the Explainability page to inspect any test-set customer, or Validate New Customer to score a new one.")
 
 # --------------------------------------------------------------------------------------
@@ -244,6 +273,16 @@ elif section == "Model Performance":
         comp_fig = px.bar(comp_df, x="model", y="test_auc", title="Test AUC by candidate model", range_y=[0, 1])
         st.plotly_chart(comp_fig, width='stretch')
 
+        sig = comparison.get("significance_test")
+        if sig:
+            st.write(f"**Is the top-2 gap statistically significant?** Paired bootstrap ({sig['n_bootstrap']} resamples) "
+                      f"on {sig['compared']}: observed diff {sig['observed_auc_diff']:+.4f}, "
+                      f"95% CI [{sig['ci_95_low']:+.4f}, {sig['ci_95_high']:+.4f}]")
+            if sig["significant_at_0.05"]:
+                st.success("✓ Statistically significant — the gap is unlikely to be sampling noise.")
+            else:
+                st.warning("⚠ Not statistically significant on this holdout set alone — the AUC gap should not be oversold as decisive on its own.")
+
         selection_report_md = get_model_selection_report_markdown()
         if selection_report_md:
             with st.expander("Full Model Selection Report (protocol, candidates, why-not-the-others)"):
@@ -257,11 +296,17 @@ elif section == "Model Performance":
         st.divider()
 
     st.subheader(f"Selected Model Performance ({comparison['selected_model'] if comparison else 'XGBoost'})")
+    boot_ci = metrics.get("bootstrap_ci", {})
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("AUC (holdout)", f"{metrics['auc']:.3f}")
-    c2.metric("KS Statistic", f"{metrics['ks_statistic']:.3f}")
-    c3.metric("Brier Score", f"{metrics['brier_score']:.3f}", help="Lower is better; 0 = perfectly calibrated & confident")
+    c1.metric("AUC (holdout)", f"{metrics['auc']:.3f}",
+               help=f"95% CI: {boot_ci['auc']['ci_95_low']:.3f}-{boot_ci['auc']['ci_95_high']:.3f}" if boot_ci.get("auc") else None)
+    c2.metric("KS Statistic", f"{metrics['ks_statistic']:.3f}",
+               help=f"95% CI: {boot_ci['ks_statistic']['ci_95_low']:.3f}-{boot_ci['ks_statistic']['ci_95_high']:.3f}" if boot_ci.get("ks_statistic") else None)
+    c3.metric("Brier Score", f"{metrics['brier_score']:.3f}",
+               help=f"95% CI: {boot_ci['brier_score']['ci_95_low']:.3f}-{boot_ci['brier_score']['ci_95_high']:.3f}" if boot_ci.get("brier_score") else "Lower is better; 0 = perfectly calibrated & confident")
     c4.metric("ECE", f"{metrics['ece']:.3f}", help="Expected Calibration Error — lower is better")
+    if boot_ci:
+        st.caption(f"95% confidence intervals (hover the ⓘ icons) from a {boot_ci.get('n_bootstrap', 2000)}-resample bootstrap of the holdout set.")
 
     st.subheader("5-Fold Stratified Cross-Validation")
     cv1, cv2 = st.columns(2)
@@ -375,17 +420,7 @@ elif section == "Explainability":
             format_func=lambda i: f"Customer #{bundle['customer_ids'][i]} (actual: {'Default' if bundle['y_true'][i] == 1 else 'No default'})",
         )
         row = decompose(bundle["shap_values"][idx], bundle["base_value"], bundle["feature_names"], bundle["X_test"][idx])
-
-        st.metric("Default Probability", f"{row['probability']*100:.0f}%")
-        cc1, cc2 = st.columns(2)
-        with cc1:
-            st.write("**Main reasons (increase risk)**")
-            for r in row["positive_reasons"]:
-                st.write(f"+ {r['label']}  ({r['delta_pct_points']:+.1f} pts)")
-        with cc2:
-            st.write("**Reduced risk**")
-            for r in row["negative_reasons"]:
-                st.write(f"- {r['label']}  ({r['delta_pct_points']:+.1f} pts)")
+        render_shap_explanation(row, bundle["base_value"])
 
         import matplotlib.pyplot as plt
 
@@ -403,11 +438,11 @@ elif section == "Explainability":
             st.pyplot(fig_w, clear_figure=True)
         with wc2:
             st.write("**Force Plot**")
-            fig_f = plt.figure()
             shap.plots.force(
                 bundle["base_value"], bundle["shap_values"][idx], bundle["X_test"][idx],
                 feature_names=bundle["feature_names"], matplotlib=True, show=False,
             )
+            fig_f = plt.gcf()
             st.pyplot(fig_f, clear_figure=True)
 
     with tab_dep:
@@ -485,19 +520,9 @@ elif section == "Validate New Customer":
         result = decompose(shap_row, base_value, FEATURE_COLS, row_df.to_numpy()[0])
         tier = risk_tier(proba)
 
-        st.metric("Default Probability", f"{proba*100:.1f}%")
         st.metric("Risk Tier", tier)
         st.caption(f"Model calibration (holdout set): Brier score {metrics['brier_score']:.3f}, ECE {metrics['ece']:.3f} — lower is better for both.")
-
-        cc1, cc2 = st.columns(2)
-        with cc1:
-            st.write("**Main reasons (increase risk)**")
-            for r in result["positive_reasons"]:
-                st.write(f"+ {r['label']}  ({r['delta_pct_points']:+.1f} pts)")
-        with cc2:
-            st.write("**Reduced risk**")
-            for r in result["negative_reasons"]:
-                st.write(f"- {r['label']}  ({r['delta_pct_points']:+.1f} pts)")
+        render_shap_explanation(result, base_value)
 
         st.info("Note: PAY_2..PAY_6 and BILL_AMT2..6 / PAY_AMT2..6 are approximated from the values you entered for simplicity — this form collects a summary profile, not 6 months of raw history.")
 
@@ -512,13 +537,30 @@ elif section == "Governance":
     )
 
     with tab_bias:
+        protected = _load_json_optional(MODELS_DIR / "protected_attributes_check.json")
+        if protected:
+            st.subheader("Fair Lending Check: Protected Attributes as Model Inputs")
+            st.warning(f"⚠ {protected['note']}")
+            pc1, pc2, pc3 = st.columns(3)
+            pc1.metric("AUC with SEX/MARRIAGE", f"{protected['auc_with_protected_attributes']:.4f}")
+            pc2.metric("AUC without SEX/MARRIAGE", f"{protected['auc_without_protected_attributes']:.4f}")
+            pc3.metric("Cost of removal", f"{protected['auc_cost_of_removal']:+.4f}")
+            st.write(f"**Recommendation:** {protected['recommendation']}")
+            st.divider()
+
         bias_report = get_bias_report()
         if not bias_report:
             st.info("Run `python -m src.bias` (or the full pipeline) to generate this report.")
         else:
             st.caption(f"Overall test-set default rate: {bias_report['overall_default_rate']:.1%}. "
                        f"Groups are flagged when their default rate deviates more than "
-                       f"{bias_report['deviation_flag_threshold']:.0%} (absolute) from the overall rate.")
+                       f"{bias_report['deviation_flag_threshold']:.0%} (absolute) from the overall rate. "
+                       f"A separate Fisher's exact test (alpha=0.05) checks whether each group's deviation is "
+                       f"statistically distinguishable from noise, rather than relying on the threshold alone.")
+            st.info("ℹ Statistical significance and practical significance are different things: with large group "
+                    "sizes, small deviations can be statistically significant without being a meaningful fairness "
+                    "concern, and with 9 groups tested at alpha=0.05, some significant results are expected by "
+                    "chance alone even with no real effect.")
             for title, key in [("Age Group", "by_age_group"), ("Sex", "by_sex"), ("Education", "by_education")]:
                 st.subheader(title)
                 gdf = pd.DataFrame(bias_report[key])
@@ -526,16 +568,20 @@ elif section == "Governance":
                     "group": "Group", "n": "N", "default_rate": "Default Rate",
                     "predicted_default_rate": "Predicted Default Rate",
                     "deviation_from_overall": "Deviation", "flagged": "Flagged",
+                    "p_value": "p-value", "significant_at_0.05": "Statistically Significant",
                 })
                 fig = px.bar(gdf, x="group", y="default_rate", title=f"Default Rate by {title}")
                 fig.add_hline(y=bias_report["overall_default_rate"], line_dash="dash", annotation_text="Overall")
                 st.plotly_chart(fig, width='stretch')
-                st.dataframe(gdf_display.style.format({
-                    "Default Rate": "{:.1%}", "Predicted Default Rate": "{:.1%}", "Deviation": "{:+.1%}",
+                st.dataframe(gdf_display[["Group", "N", "Default Rate", "Predicted Default Rate", "Deviation", "Flagged", "p-value", "Statistically Significant"]].style.format({
+                    "Default Rate": "{:.1%}", "Predicted Default Rate": "{:.1%}", "Deviation": "{:+.1%}", "p-value": "{:.4f}",
                 }), width='stretch')
                 flagged = gdf[gdf["flagged"]]
+                significant = gdf[gdf["significant_at_0.05"]]
                 if len(flagged):
-                    st.warning(f"⚠ Flagged: {', '.join(flagged['group'])}")
+                    st.warning(f"⚠ Threshold-flagged: {', '.join(flagged['group'])}")
+                if len(significant):
+                    st.caption(f"Statistically significant (Fisher's exact): {', '.join(significant['group'])}")
 
     with tab_drift:
         drift_summary = get_drift_summary()
@@ -600,7 +646,7 @@ elif section == "Governance":
                 filtered.rename(columns={
                     "customer_id": "Customer ID", "probability": "Probability", "risk_tier": "Risk Tier",
                     "top_feature_1": "Top Factor 1", "top_feature_2": "Top Factor 2", "top_feature_3": "Top Factor 3",
-                    "actual_default": "Actual Default", "scored_at": "Scored At",
+                    "actual_default": "Actual Default", "model_version": "Model Version", "scored_at": "Scored At",
                 }),
                 width='stretch', height=400,
             )

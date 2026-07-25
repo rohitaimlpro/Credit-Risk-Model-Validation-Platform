@@ -41,6 +41,8 @@ def log_metrics_to_mlflow(metrics: dict):
                 "ks_statistic": metrics["ks_statistic"],
                 "brier_score": metrics["brier_score"],
                 "ece": metrics["ece"],
+                "auc_ci_low": metrics["bootstrap_ci"]["auc"]["ci_95_low"],
+                "auc_ci_high": metrics["bootstrap_ci"]["auc"]["ci_95_high"],
             }
         )
 
@@ -63,6 +65,29 @@ def expected_calibration_error(y_true: np.ndarray, proba: np.ndarray, n_bins: in
         bin_acc = y_true[mask].mean()
         ece += (mask.sum() / n) * abs(bin_conf - bin_acc)
     return float(ece)
+
+
+def bootstrap_confidence_intervals(y_true: np.ndarray, proba: np.ndarray, n_bootstrap: int = 2000, random_state: int = 42) -> dict:
+    """95% CIs on AUC/KS/Brier via resampling the test set — a bare point estimate like
+    "AUC = 0.781" doesn't say how much that number would move on a different sample of
+    customers; the CI does."""
+    rng = np.random.RandomState(random_state)
+    n = len(y_true)
+    aucs, kss, briers = [], [], []
+    for _ in range(n_bootstrap):
+        idx = rng.randint(0, n, n)
+        y_s, p_s = y_true[idx], proba[idx]
+        if y_s.sum() == 0 or y_s.sum() == n:
+            continue
+        aucs.append(roc_auc_score(y_s, p_s))
+        kss.append(ks_statistic(y_s, p_s))
+        briers.append(brier_score_loss(y_s, p_s))
+
+    def ci(values):
+        lo, hi = np.percentile(values, [2.5, 97.5])
+        return {"point_estimate": float(np.mean(values)), "ci_95_low": float(lo), "ci_95_high": float(hi)}
+
+    return {"n_bootstrap": len(aucs), "auc": ci(aucs), "ks_statistic": ci(kss), "brier_score": ci(briers)}
 
 
 def load_model() -> XGBClassifier:
@@ -117,6 +142,9 @@ def run():
         y_test=y_test, proba_test=proba_test,
     )
 
+    print("Computing bootstrap confidence intervals (2000 resamples)...")
+    bootstrap_ci = bootstrap_confidence_intervals(y_test, proba_test)
+
     metrics = {
         "auc": float(auc),
         "ks_statistic": float(ks),
@@ -126,6 +154,7 @@ def run():
         "threshold": DEFAULT_THRESHOLD,
         "n_test": int(test_mask.sum()),
         "default_rate_test": float(y_test.mean()),
+        "bootstrap_ci": bootstrap_ci,
     }
     with open(MODELS_DIR / "metrics.json", "w") as f:
         json.dump(metrics, f, indent=2)
