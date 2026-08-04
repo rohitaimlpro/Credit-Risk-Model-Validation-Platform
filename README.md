@@ -32,6 +32,18 @@ Dataset: [UCI "Default of Credit Card Clients"](https://archive.ics.uci.edu/data
   SEX/MARRIAGE as direct model inputs. Also an EDA notebook (`notebooks/eda.ipynb`)
   whose findings are independently cross-checked against the trained model's own SHAP
   importances and a real feature-engineering ablation, not just asserted.
+- **Milestone 5 (hyperparameter tuning) — done**: `src/hyperparameter_tuning.py`
+  searches the production XGBoost model only (not the 3 baselines, which already lost
+  the selection comparison) via `RandomizedSearchCV` — 100 iterations across 8
+  hyperparameters, using the same 5-fold CV as everywhere else in this project, on the
+  training set only, with the test set touched exactly once at the end to avoid leaking
+  it into the search. Result: tuning improved CV AUC only marginally (+0.0020) and
+  scored *worse* on the untouched test set (-0.0005) — below the adoption threshold, so
+  the original hand-picked defaults were kept. This is a standalone, one-time study
+  (run via `python -m src.hyperparameter_tuning`), not part of `run_pipeline.py`, since
+  it's exploratory rather than something that needs to rerun on every pipeline
+  execution. Outputs `models/tuning_results.json` and
+  `reports/hyperparameter_tuning_report.md/.pdf`.
 
 ## Architecture
 
@@ -98,6 +110,8 @@ src/
                             + paired bootstrap significance test vs. closest competitor
                             + Model Selection Report (protocol, rationale, why-not-the-others)
   train.py                 XGBoost training + 5-fold stratified CV + MLflow tracking
+  hyperparameter_tuning.py RandomizedSearchCV over the production model only (not the
+                            baselines); standalone study, not part of run_pipeline.py
   evaluate.py              model validation metrics + bootstrap 95% CIs + predictions.csv
   explain.py               SHAP global/local/dependence helpers + risk_tier
   decision_log.py          per-customer audit trail (probability, risk tier, top SHAP drivers)
